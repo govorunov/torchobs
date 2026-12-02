@@ -1,0 +1,308 @@
+# TorchOBS Benchmark Configuration - AdamW on Small to Medium Problems
+# Test problems from small to large (up to ~20M parameters)
+
+# Global settings
+global:
+  # Output directory for all results
+  output_dir: "./results"
+
+  # Random seed for reproducibility
+  random_seed: 42
+
+  # Default number of epochs
+  num_epochs: 20
+
+  # Default batch size
+  batch_size: 128
+
+  # Training log interval (log every N batches)
+  train_log_interval: 100
+
+  # Print training iteration info
+  print_train_iter: false
+
+  # Data directory (where datasets are stored)
+  data_dir: null  # null = use default
+
+# Test problems to benchmark (22 problems)
+test_problems:
+  # ========================================
+  # MNIST problems (4 problems, 7.8K-3M params)
+  # ========================================
+  - name: mnist_logreg
+    num_epochs: 5
+    batch_size: 128
+
+  - name: mnist_mlp
+    num_epochs: 10
+    batch_size: 128
+
+  - name: mnist_2c2d
+    num_epochs: 20
+    batch_size: 128
+
+  # Note: VAE dimension bug fixed, but may have DataLoader issues on macOS
+  - name: mnist_vae
+    num_epochs: 30
+    batch_size: 128
+
+  # ========================================
+  # Fashion-MNIST problems (4 problems, 7.8K-3M params)
+  # ========================================
+  - name: fmnist_logreg
+    num_epochs: 5
+    batch_size: 128
+
+  - name: fmnist_mlp
+    num_epochs: 10
+    batch_size: 128
+
+  - name: fmnist_2c2d
+    num_epochs: 20
+    batch_size: 128
+
+  # Note: VAE dimension bug fixed, but may have DataLoader issues on macOS
+  - name: fmnist_vae
+    num_epochs: 30
+    batch_size: 128
+
+  # ========================================
+  # CIFAR-10 problems (1 problem, 1.4M params)
+  # Note: VGG16/19 excluded (>10M params)
+  # ========================================
+  - name: cifar10_3c3d
+    num_epochs: 50
+    batch_size: 128
+
+  # ========================================
+  # CIFAR-100 problems (3 problems, 1.4M-9M params)
+  # Note: VGG16/19 replaced with Food-101 versions
+  # ========================================
+  - name: cifar100_3c3d
+    num_epochs: 50
+    batch_size: 128
+
+  - name: cifar100_allcnnc
+    num_epochs: 50
+    batch_size: 256
+
+  - name: cifar100_wrn404
+    num_epochs: 50
+    batch_size: 128
+
+  # ========================================
+  # Food-101 problems (3 problems, 2.8M-139M params)
+  # ========================================
+  - name: food101_vit_micro
+    num_epochs: 50
+    batch_size: 128
+
+  # VGG variants excluded from small config (>100M params)
+  # - name: food101_vgg16
+  #   num_epochs: 50
+  #   batch_size: 128
+
+  # - name: food101_vgg19
+  #   num_epochs: 50
+  #   batch_size: 128
+
+  # ========================================
+  # SVHN problems (2 problems, 1.4M-2.7M params)
+  # ========================================
+  - name: svhn_3c3d
+    num_epochs: 40
+    batch_size: 128
+
+  - name: svhn_wrn164
+    num_epochs: 40
+    batch_size: 128
+
+  # ========================================
+  # Text generation problems (~500K-1.2M params)
+  # ========================================
+  - name: ptb_lstm
+    num_epochs: 30
+    batch_size: 64
+
+  - name: ptb_gpt_micro
+    num_epochs: 30
+    batch_size: 64
+
+  # ========================================
+  # Synthetic optimization problems (4 problems, 2-100 params)
+  # ========================================
+  - name: quadratic_deep
+    num_epochs: 100
+    batch_size: 128
+
+  - name: two_d_rosenbrock
+    num_epochs: 100
+    batch_size: 128
+
+  - name: two_d_beale
+    num_epochs: 100
+    batch_size: 128
+
+  - name: two_d_branin
+    num_epochs: 100
+    batch_size: 128
+
+# Optimizers to benchmark
+optimizers:
+  # AdamW optimizer with standard hyperparameters
+  - name: AdamW
+    learning_rate: 0.001
+    betas: [0.9, 0.999]
+    eps: 1.0e-08
+    weight_decay: 1.0e-04  # Standard for CNNs; problem-specific overrides below
+
+  # Lion optimizer (EvoLved Sign Momentum)
+  # Requires: pip install lion-pytorch
+  # Key differences from AdamW:
+  #   - Uses sign of momentum update → effective step size is larger, so lr must be ~3–10x smaller
+  #   - No epsilon (sign operation is numerically clean)
+  #   - Weight decay should be ~3–10x larger than AdamW equivalent to compensate
+  #   - betas=(0.9, 0.99) per the original paper (β₂ tighter than Adam's 0.999)
+  - name: Lion
+    optimizer_class: pytorch_optimizer.Lion
+    learning_rate: 1.0e-04   # ~1/3 of AdamW lr
+    betas: [0.9, 0.99]
+    weight_decay: 1.0e-03    # ~10x AdamW baseline; problem-specific overrides below
+
+  # Muon on hidden weight matrices + AdamW on embeddings, output layer and 1D params
+  # (torchobs.optimizers.Muon; lr is rescaled to match AdamW update RMS)
+  # - name: Muon
+  #   learning_rate: 0.001
+  #   weight_decay: 1.0e-04
+
+  # Example how to add a custom optimizer:
+  # A custom optimizer need to implement PyTorch optimizer interface (inherit from torch.optim.Optimizer)
+  # and be importable by its class name
+  # - name: MyOptimizer
+  #   optimizer_class: my_package.MyOptimizer # Import path to the custom optimizer class
+  #   learning_rate: 0.001
+  #   my_param: 0.1 # Any extra key is passed to the optimizer constructor as a keyword argument
+
+
+# Problem-specific optimizer overrides
+overrides:
+  # Logistic regression problems need higher learning rate
+  mnist_logreg:
+    AdamW:
+      learning_rate: 0.01
+    Lion:
+      learning_rate: 3.0e-03  # ~1/3 of AdamW override
+
+  fmnist_logreg:
+    AdamW:
+      learning_rate: 0.01
+    Lion:
+      learning_rate: 3.0e-03
+
+  # VAEs: weight decay fights the KL-regularized latent space; must be zero
+  mnist_vae:
+    AdamW:
+      weight_decay: 0.0
+    Lion:
+      weight_decay: 0.0
+
+  fmnist_vae:
+    AdamW:
+      weight_decay: 0.0
+    Lion:
+      weight_decay: 0.0
+
+  # ResNets: standard weight decay is 5e-4 for AdamW; scale up ~10x for Lion
+  cifar100_wrn404:
+    AdamW:
+      learning_rate: 0.001
+      weight_decay: 5.0e-04
+      lr_schedule:
+        epochs: [30, 40]
+        factors: [0.1, 0.1]
+    Lion:
+      learning_rate: 3.0e-04
+      weight_decay: 5.0e-03
+      lr_schedule:
+        epochs: [30, 40]
+        factors: [0.1, 0.1]
+
+  svhn_wrn164:
+    AdamW:
+      learning_rate: 0.001
+      weight_decay: 5.0e-04
+      lr_schedule:
+        epochs: [25, 35]
+        factors: [0.1, 0.1]
+    Lion:
+      learning_rate: 3.0e-04
+      weight_decay: 5.0e-03
+      lr_schedule:
+        epochs: [25, 35]
+        factors: [0.1, 0.1]
+
+  # LSTMs: weight decay is near-universally 0 for RNNs
+  ptb_lstm:
+    AdamW:
+      learning_rate: 0.001
+      weight_decay: 0.0
+    Lion:
+      learning_rate: 3.0e-04
+      weight_decay: 0.0
+
+  # GPT-Micro: small transformer; weight_decay=0.01 follows BERT/GPT practice
+  ptb_gpt_micro:
+    AdamW:
+      learning_rate: 0.0003
+      weight_decay: 0.0
+    Lion:
+      learning_rate: 1.0e-04  # ~1/3 of AdamW; sign steps are large on seq models
+      weight_decay: 0.0
+
+  # ViT-Micro: small transformer; weight_decay=0.01 follows DeiT practice
+  food101_vit_micro:
+    AdamW:
+      learning_rate: 0.0003
+      weight_decay: 0.0
+    Lion:
+      learning_rate: 1.0e-04
+      weight_decay: 1.0e-02  # Transformers benefit from stronger decoupled decay with Lion
+
+  # Food-101 VGG problems need lower weight decay to prevent instability
+  # food101_vgg16:
+  #   AdamW:
+  #     learning_rate: 0.001
+  #     weight_decay: 0.0005  # Use problem default (5e-4) instead of 0.01
+  #     lr_schedule:
+  #       epochs: [25, 35]
+  #       factors: [0.1, 0.1]
+
+  # food101_vgg19:
+  #   AdamW:
+  #     learning_rate: 0.001
+  #     weight_decay: 0.0005  # Use problem default (5e-4) instead of 0.01
+
+  # Synthetic problems might benefit from higher learning rate
+  quadratic_deep:
+    AdamW:
+      learning_rate: 0.01
+    Lion:
+      learning_rate: 3.0e-03  # Sign updates on smooth quadratics need smaller lr
+
+  two_d_rosenbrock:
+    AdamW:
+      learning_rate: 0.01
+    Lion:
+      learning_rate: 3.0e-03
+
+  two_d_beale:
+    AdamW:
+      learning_rate: 0.01
+    Lion:
+      learning_rate: 3.0e-03
+
+  two_d_branin:
+    AdamW:
+      learning_rate: 0.01
+    Lion:
+      learning_rate: 3.0e-03
