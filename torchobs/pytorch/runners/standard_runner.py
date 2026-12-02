@@ -280,6 +280,24 @@ class StandardRunner(object):
                      if checkpoint_dir else None)
         ckpt = runner_utils.load_checkpoint(ckpt_path, fingerprint) if ckpt_path else None
 
+        # --- MLflow experiment + the run a checkpoint continues ---
+        exp_name = experiment or "Default"
+        active_exp = mlflow.set_experiment(exp_name)
+        resume_run_id = ckpt.get("mlflow_run_id") if ckpt else None
+        if resume_run_id:
+            try:
+                prev = mlflow.tracking.MlflowClient().get_run(resume_run_id)
+            except Exception:
+                print(f"MLflow run {resume_run_id} not found; logging to a new run.")
+                resume_run_id = None
+            else:
+                if prev.info.experiment_id != active_exp.experiment_id:
+                    # MLflow cannot continue a run of another experiment, and a new
+                    # run would miss the first epochs: start this run from scratch.
+                    print(f"Ignoring checkpoint {ckpt_path}: its MLflow run "
+                          f"{resume_run_id} is not in experiment {exp_name}.")
+                    ckpt, resume_run_id = None, None
+
         # Metric accumulators (saved in checkpoints)
         hist = {
             "train_losses": [], "test_losses": [], "minibatch_train_losses": [],
@@ -308,20 +326,12 @@ class StandardRunner(object):
                                      self._optimizer_name, run_folder_name)
             os.makedirs(directory, exist_ok=True)
 
-        # --- MLflow setup ---
-        mlflow.set_experiment(experiment or "Default")
+        # --- MLflow run name ---
         run_name = "{optimizer}__{problem}__{ts}".format(
             optimizer=self._optimizer_name,
             problem=testproblem,
             ts=datetime.now(timezone.utc).strftime("%Y-%m-%d-%H-%M-%S"),
         )
-        resume_run_id = ckpt.get("mlflow_run_id") if ckpt else None
-        if resume_run_id:
-            try:
-                mlflow.tracking.MlflowClient().get_run(resume_run_id)
-            except Exception:
-                print(f"MLflow run {resume_run_id} not found; logging to a new run.")
-                resume_run_id = None
 
         def evaluate(data_loader, is_test=True):
             tproblem.model.eval()

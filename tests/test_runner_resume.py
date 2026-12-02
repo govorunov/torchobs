@@ -48,7 +48,9 @@ def tmp_tracking(tmp_path, monkeypatch):
     uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
     mlflow.set_tracking_uri(uri)
     # sqlite stores put artifacts under ./mlruns unless the experiment says otherwise
-    mlflow.create_experiment("resume-test", artifact_location=str(tmp_path / "artifacts"))
+    mlflow.create_experiment(
+        "resume-test", artifact_location=str(tmp_path / "artifacts")
+    )
     old_workers = config.get_num_workers()
     config.set_num_workers(0)
     yield tmp_path
@@ -122,6 +124,28 @@ def test_checkpoint_of_other_settings_is_ignored(tmp_tracking):
     assert len(res["test_losses"]) == 5
     # The first run's checkpoint is still there (different fingerprint).
     assert len(os.listdir(tmp_tracking / "ckpt")) == 1
+
+
+def test_checkpoint_of_run_in_other_experiment_restarts(tmp_tracking):
+    """A checkpoint whose MLflow run landed in another experiment is not resumed."""
+    runner = StandardRunner(CrashingAdam, [])
+    CrashingAdam.crash_after, CrashingAdam.steps = 40, 0
+    with pytest.raises(RuntimeError):
+        _run(runner, tmp_tracking / "a", tmp_tracking / "ckpt")
+    assert len(os.listdir(tmp_tracking / "ckpt")) == 1
+    # Move the crashed run's experiment out from under it: same name, new id.
+    client = mlflow.tracking.MlflowClient()
+    old = client.get_experiment_by_name("resume-test")
+    client.rename_experiment(old.experiment_id, "resume-test-old")
+    mlflow.create_experiment(
+        "resume-test", artifact_location=str(tmp_tracking / "artifacts2")
+    )
+    res = _run(runner, tmp_tracking / "b", tmp_tracking / "ckpt")
+    assert len(res["test_losses"]) == 5 and len(res["epoch_times"]) == 4
+    assert os.listdir(tmp_tracking / "ckpt") == []
+    runs = mlflow.search_runs(experiment_names=["resume-test"])
+    assert len(runs) == 1
+    assert "tags.torchobs.resumed_at_epoch" not in runs.columns
 
 
 def test_divergence_stops_early_and_pads_with_nan(tmp_tracking):

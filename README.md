@@ -317,7 +317,8 @@ test_problems:
   problem, optimizer name, hyperparameters, schedule, seed, epochs, batch size,
   problem params, experiment and workers) resumes after the last finished
   epoch and continues the same MLflow (and wandb) run. A checkpoint written
-  with other settings is ignored. Each epoch reseeds the RNGs from
+  with other settings is ignored, and so is one whose MLflow run is not in
+  the run's experiment (the run then starts from scratch). Each epoch reseeds the RNGs from
   `(seed, epoch)`, so a resumed run gives the same curves as an uninterrupted
   one, and the data order never depends on how many random numbers an
   optimizer draws.
