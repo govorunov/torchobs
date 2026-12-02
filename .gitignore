@@ -64,9 +64,10 @@ baselines/
 /planning/*
 !/planning/.gitkeep
 
-### MLflow ###
+### MLflow / wandb ###
 mlruns/
 mlflow.db
+wandb/
 
 ### Testing ###
 .pytest_cache/

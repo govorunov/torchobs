@@ -115,6 +115,11 @@ advanced:
 | `data_dir` | string | `null` | Data directory (null = default) |
 | `experiment` | string | `null` | MLflow experiment name. Null → runs land in "Default" |
 | `run_tags` | dict | `{}` | Tags applied to every MLflow run (see [Tags](#tags)) |
+| `lr_schedule` | dict | `null` (constant) | Default LR schedule for all optimizers (README §7) |
+| `num_workers` | int | `4` | DataLoader worker processes per run; CLI `--num-workers` (README §11) |
+| `checkpoint_dir` | string | `null` | Save a checkpoint every epoch and resume interrupted runs; CLI `--checkpoint-dir` (README §11) |
+| `stop_on_divergence` | bool | `true` | Stop a run when a loss becomes NaN/inf (README §11) |
+| `wandb` | dict | disabled | Weights & Biases logging (README §10) |
 
 **MLflow tracking URI** is not a YAML field. Set `MLFLOW_TRACKING_URI` in the environment if you need a remote server or non-default path. The default is `./mlruns` (file-based, no server required).
 
@@ -127,6 +132,11 @@ test_problems:
   - name: mnist_mlp          # Required: problem name
     num_epochs: 10           # Optional: override global
     batch_size: 128          # Optional: override global
+    num_workers: 2           # Optional: override global
+    lr_schedule: null        # Optional: schedule for every optimizer on this problem
+    dropout: 0.1             # Any other key: test-problem constructor argument
+    label_noise: 0.2         # Classification only: corrupt 20% of training labels
+    label_noise_seed: 0      #   (fixed per run; test labels stay clean; README §9)
 ```
 
 Available test problems:

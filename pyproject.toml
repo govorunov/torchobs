@@ -44,6 +44,7 @@ dependencies = [
 torchobs = "torchobs.cli:main"
 
 [project.optional-dependencies]
+wandb = ["wandb>=0.19"]
 # PyTorch is now a required dependency (kept for backwards compatibility)
 pytorch = []
 dev = [

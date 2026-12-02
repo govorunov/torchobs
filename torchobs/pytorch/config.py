@@ -4,6 +4,7 @@ This module provides global configuration settings for:
 - Data directory location (where datasets are stored)
 - Baseline directory location (where baseline results are stored)
 - Default floating point precision
+- DataLoader defaults (number of worker processes, pinned memory)
 """
 
 import os
@@ -14,6 +15,8 @@ from typing import Union
 _DATA_DIR = os.path.abspath("data")
 _BASELINE_DIR = os.path.abspath("baselines")
 _DTYPE = torch.float32
+_NUM_WORKERS = 4
+_PIN_MEMORY = None  # None: pin when CUDA is available
 
 
 def get_data_dir() -> str:
@@ -91,3 +94,33 @@ def set_dtype(dtype: Union[torch.dtype, str]) -> None:
         raise ValueError(f"Invalid dtype: {dtype}. Use torch.float32 or torch.float64.")
 
     _DTYPE = dtype
+
+
+def get_num_workers() -> int:
+    """Default number of DataLoader worker processes (used when a dataset is
+    created without an explicit ``num_workers``)."""
+    return _NUM_WORKERS
+
+
+def set_num_workers(num_workers: int) -> None:
+    """Set the default number of DataLoader worker processes.
+
+    With several runs sharing one machine, lower this so the workers of all
+    runs fit the CPU cores. It changes which worker augments which batch, so
+    keep it fixed within a comparison.
+    """
+    global _NUM_WORKERS
+    if int(num_workers) < 0:
+        raise ValueError("num_workers must be >= 0")
+    _NUM_WORKERS = int(num_workers)
+
+
+def get_pin_memory() -> bool:
+    """Whether DataLoaders pin host memory (default: when CUDA is available)."""
+    return torch.cuda.is_available() if _PIN_MEMORY is None else _PIN_MEMORY
+
+
+def set_pin_memory(pin_memory) -> None:
+    """Set DataLoader ``pin_memory`` (``None`` restores the CUDA-based default)."""
+    global _PIN_MEMORY
+    _PIN_MEMORY = None if pin_memory is None else bool(pin_memory)

@@ -1,6 +1,8 @@
 """Quadratic dataset for TorchOBS PyTorch backend."""
 
 import numpy as np
+from typing import Optional
+
 import torch
 from torch.utils.data import Dataset as TorchDataset, TensorDataset
 from .dataset import DataSet
@@ -26,7 +28,8 @@ class Quadratic(DataSet):
             and test datasets. Defaults to 1000.
         noise_level (float): Standard deviation of the data points around the mean.
             The data points are drawn from a Gaussian distribution. Defaults to 0.6.
-        num_workers (int): Number of subprocesses for data loading. Defaults to 4.
+        num_workers (int, optional): Number of subprocesses for data loading.
+            Defaults to ``config.get_num_workers()``.
 
     Attributes:
         train_loader (DataLoader): DataLoader for training data (shuffled).
@@ -45,7 +48,7 @@ class Quadratic(DataSet):
         dim: int = 100,
         train_size: int = 1000,
         noise_level: float = 0.6,
-        num_workers: int = 4
+        num_workers: Optional[int] = None
     ):
         """Creates a new Quadratic dataset instance.
 

@@ -31,7 +31,7 @@ def float2str(x):
 
 def make_run_name(batch_size, num_epochs, learning_rate,
                   lr_sched_epochs, lr_sched_factors, random_seed,
-                  **optimizer_hyperparams):
+                  lr_schedule_str=None, **optimizer_hyperparams):
     """Creates a name for the output file of an optimizer run.
 
     Generates a descriptive folder name containing all hyperparameters and
@@ -46,6 +46,8 @@ def make_run_name(batch_size, num_epochs, learning_rate,
         lr_sched_factors (list): A list of factors (floats) by which to change the
             learning rate.
         random_seed (int): Random seed used.
+        lr_schedule_str (str, optional): Description of a non-step schedule
+            (e.g. ``cosine-warmupepochs1``), appended after the learning rate.
         **optimizer_hyperparams: Additional optimizer hyperparameters.
 
     Returns:
@@ -67,6 +69,8 @@ def make_run_name(batch_size, num_epochs, learning_rate,
                                               ) else str(hp_value))
     if lr_sched_epochs is None:
         run_folder_name += "lr__{0:s}".format(float2str(learning_rate))
+        if lr_schedule_str:
+            run_folder_name += "__lr_schedule__" + lr_schedule_str
     else:
         run_folder_name += ("lr_schedule__{0:d}_{1:s}".format(
             0, float2str(learning_rate)))
@@ -126,3 +130,54 @@ def make_lr_schedule(lr_base, lr_sched_epochs, lr_sched_factors):
     sched = {n: f * lr_base for n, f in zip(lr_sched_epochs, lr_sched_factors)}
     sched[0] = lr_base
     return sched
+
+
+# ---------------------------------------------------------------------------
+# Checkpoints
+# ---------------------------------------------------------------------------
+
+def run_fingerprint_hash(fingerprint):
+    """Short stable hash of a run's settings (dict of JSON-able values)."""
+    import hashlib
+    import json
+    blob = json.dumps(fingerprint, sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode()).hexdigest()[:16]
+
+
+def checkpoint_path(checkpoint_dir, fingerprint):
+    """File that holds the checkpoint of the run described by ``fingerprint``."""
+    import os
+    name = "{}__{}__s{}__{}.pt".format(
+        fingerprint["testproblem"], fingerprint["optimizer"],
+        fingerprint["random_seed"], run_fingerprint_hash(fingerprint))
+    return os.path.join(checkpoint_dir, name.replace(os.sep, "_"))
+
+
+def load_checkpoint(path, fingerprint):
+    """Load a checkpoint written for exactly this run, else return None."""
+    import json
+    import os
+    import torch
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as e:  # noqa: BLE001 - a broken file means "start over"
+        print(f"Ignoring unreadable checkpoint {path}: {e}")
+        return None
+    same = (json.dumps(ckpt.get("fingerprint"), sort_keys=True, default=str)
+            == json.dumps(fingerprint, sort_keys=True, default=str))
+    if not same:
+        print(f"Ignoring checkpoint {path}: written for different settings.")
+        return None
+    return ckpt
+
+
+def save_checkpoint(path, payload):
+    """Write atomically (temp file + rename), so a crash never leaves half a file."""
+    import os
+    import torch
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    torch.save(payload, tmp)
+    os.replace(tmp, path)

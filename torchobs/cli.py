@@ -65,6 +65,11 @@ def benchmark(
     tags: Optional[dict] = typer.Option(None, "--tags", metavar="KEY=VAL[,...]", help="Extra tags to attach to every run (merged with YAML run_tags; CLI wins on conflicts)", parser=_parse_tags),
     experiment: Optional[str] = typer.Option(None, "--experiment", metavar="NAME", help="MLflow experiment name (overrides YAML global.experiment)"),
     seeds: Optional[list] = typer.Option(None, "--seeds", metavar="SEED[,...]", help="Comma-separated random seeds (overrides YAML global.random_seed(s))", parser=_parse_list),
+    wandb: Optional[bool] = typer.Option(None, "--wandb/--no-wandb", help="Enable/disable Weights & Biases logging (overrides YAML global.wandb.enabled)"),
+    wandb_project: Optional[str] = typer.Option(None, "--wandb-project", metavar="NAME", help="wandb project (overrides YAML global.wandb.project)"),
+    wandb_mode: Optional[str] = typer.Option(None, "--wandb-mode", metavar="MODE", help="wandb mode: online, offline or disabled"),
+    num_workers: Optional[int] = typer.Option(None, "--num-workers", metavar="N", help="DataLoader workers per run (overrides YAML global.num_workers and per-problem values)"),
+    checkpoint_dir: Optional[str] = typer.Option(None, "--checkpoint-dir", metavar="DIR", help="Save a checkpoint every epoch and resume interrupted runs (overrides YAML global.checkpoint_dir)"),
 ):
     """Run optimizer benchmark suite."""
     import mlflow  # noqa: F401
@@ -119,6 +124,22 @@ def benchmark(
             raise typer.Exit(1)
         optimizer_list = [o for o in optimizer_list if o["name"] in set(optimizer_filter)]
 
+    wandb_cfg = dict(global_config.get("wandb") or {})
+    if wandb is not None:
+        wandb_cfg["enabled"] = wandb
+    if wandb_project:
+        wandb_cfg["project"] = wandb_project
+    if wandb_mode:
+        wandb_cfg["mode"] = wandb_mode
+    global_config["wandb"] = wandb_cfg
+
+    if checkpoint_dir:
+        global_config["checkpoint_dir"] = checkpoint_dir
+    if num_workers is not None:
+        global_config["num_workers"] = num_workers
+        for p in test_problems:
+            p.pop("num_workers", None)
+
     experiment_name = experiment or global_config.get("experiment")
     run_tags        = {**(global_config.get("run_tags", {}) or {}), **(tags or {})}
 
@@ -133,6 +154,9 @@ def benchmark(
     print(f"\nTotal runs: {len(test_problems) * len(optimizer_list) * len(seed_list)}")
     print(f"Output directory: {global_config.get('output_dir', './results')}")
     print(f"MLflow experiment: {experiment_name or 'Default'}")
+    if wandb_cfg.get("enabled"):
+        print(f"wandb: project={wandb_cfg.get('project')} mode={wandb_cfg.get('mode', 'online')}"
+              f" group={wandb_cfg.get('group') or experiment_name or 'Default'}")
 
     if dry_run:
         print("\nDry run — no benchmarks executed.")
@@ -187,10 +211,14 @@ def analyze(
     before: Optional[str] = typer.Option(None, "--before", metavar="YYYY-MM-DD", help="Keep runs started on or before this date"),
     tags: Optional[dict] = typer.Option(None, "--tags", metavar="KEY=VAL[,...]", help="Filter to runs that have all specified tags (e.g. group=ablation,version=v2)", parser=_parse_tags),
     output: str = typer.Option("./results/benchmark_report.html", "--output", metavar="FILE", help="Report output path"),
+    average_seeds: bool = typer.Option(False, "--average-seeds", help="Select one run per seed (by --strategy) and report mean ± std over seeds"),
+    csv: Optional[str] = typer.Option(None, "--csv", metavar="FILE", help="Also write a summary table (final/best metrics, ± std with --average-seeds) as CSV"),
+    scores: bool = typer.Option(True, "--scores/--no-scores", help="Add scores across problems (ranks, normalized score, performance profile, speed)"),
+    baseline: Optional[str] = typer.Option(None, "--baseline", metavar="OPT", help="Optimizer whose best test value is the speed target (default: AdamW if present)"),
 ):
     """Generate HTML report from tracked runs."""
     from torchobs.analyze import load_and_select_runs, load_run_timeseries, \
-        generate_html_report, print_summary
+        generate_html_report, print_summary, aggregate_seeds, write_summary_csv
 
     print("=" * 80)
     print("TorchOBS Benchmark Results Analysis")
@@ -206,6 +234,7 @@ def analyze(
         after=after,
         before=before,
         tags=tags,
+        per_seed=average_seeds,
     )
 
     if not run_metas:
@@ -216,19 +245,35 @@ def analyze(
           f"({len({r['testproblem'] for r in run_metas})} problem(s), "
           f"{len({r['optimizer'] for r in run_metas})} optimizer(s))")
 
-    print_summary(run_metas)
-
     print("\nLoading time-series data...")
     timeseries_by_run_id = {}
     for r in run_metas:
         print(f"  {r['run_id'][:8]}  {r['optimizer']} / {r['testproblem']}")
         timeseries_by_run_id[r["run_id"]] = load_run_timeseries(r["run_id"])
 
+    if average_seeds:
+        run_metas, timeseries_by_run_id = aggregate_seeds(run_metas, timeseries_by_run_id)
+        print(f"\nAveraged into {len(run_metas)} (problem, optimizer) group(s)")
+
+    print_summary(run_metas)
+    if csv:
+        write_summary_csv(run_metas, csv)
+
+    agg = None
+    n_opts = len({r["optimizer"] for r in run_metas})
+    n_probs = len({r["testproblem"] for r in run_metas})
+    if scores and n_opts > 1 and n_probs > 1:
+        from torchobs.aggregate import aggregate_scores, print_aggregate, write_aggregate_csv
+        agg = aggregate_scores(run_metas, timeseries_by_run_id, baseline=baseline)
+        print_aggregate(agg)
+        if csv:
+            write_aggregate_csv(agg, csv)
+
     print("\n" + "=" * 80)
     print("Generating HTML report...")
     print("=" * 80 + "\n")
 
-    output_file = generate_html_report(run_metas, timeseries_by_run_id, output)
+    output_file = generate_html_report(run_metas, timeseries_by_run_id, output, aggregate=agg)
 
     import os
     abs_path  = os.path.abspath(output_file)

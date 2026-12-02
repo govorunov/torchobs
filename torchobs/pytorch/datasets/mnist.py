@@ -1,6 +1,8 @@
 """MNIST dataset for TorchOBS PyTorch backend."""
 
 import os
+from typing import Optional
+
 import torch
 import torchvision
 import torchvision.transforms as transforms
@@ -26,7 +28,8 @@ class MNIST(DataSet):
             test), the remainder is dropped in each epoch (after shuffling).
         train_eval_size (int, optional): Number of training examples to use for
             evaluation during training. Defaults to 10,000 (size of test set).
-        num_workers (int): Number of subprocesses for data loading. Defaults to 4.
+        num_workers (int, optional): Number of subprocesses for data loading.
+            Defaults to ``config.get_num_workers()``.
 
     Attributes:
         train_loader (DataLoader): DataLoader for training data (shuffled).
@@ -42,7 +45,7 @@ class MNIST(DataSet):
         self,
         batch_size: int,
         train_eval_size: int = 10000,
-        num_workers: int = 4
+        num_workers: Optional[int] = None
     ):
         """Creates a new MNIST dataset instance.
 

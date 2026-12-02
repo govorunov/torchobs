@@ -1,5 +1,7 @@
 """CIFAR-100 dataset for TorchOBS PyTorch backend."""
 
+from typing import Optional
+
 import torch
 import torchvision
 import torchvision.transforms as transforms
@@ -58,7 +60,8 @@ class CIFAR100(DataSet):
             data. Defaults to True.
         train_eval_size (int, optional): Number of training examples to use for
             evaluation during training. Defaults to 10,000 (size of test set).
-        num_workers (int): Number of subprocesses for data loading. Defaults to 4.
+        num_workers (int, optional): Number of subprocesses for data loading.
+            Defaults to ``config.get_num_workers()``.
 
     Attributes:
         train_loader (DataLoader): DataLoader for training data (shuffled).
@@ -75,7 +78,7 @@ class CIFAR100(DataSet):
         batch_size: int,
         data_augmentation: bool = True,
         train_eval_size: int = 10000,
-        num_workers: int = 4
+        num_workers: Optional[int] = None
     ):
         """Creates a new CIFAR-100 dataset instance.
 

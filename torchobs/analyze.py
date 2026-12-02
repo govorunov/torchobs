@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """
 TorchOBS result analysis: loads runs from MLflow, selects one run per
-(testproblem, optimizer) group, and generates an interactive HTML report.
+(testproblem, optimizer) group -- or one per seed and averages over seeds --
+and generates an interactive HTML report (and optionally a CSV summary).
 """
 
 import json
@@ -37,6 +38,7 @@ def load_and_select_runs(
     after=None,
     before=None,
     tags=None,
+    per_seed=False,
 ):
     """Query MLflow for runs and select one per (testproblem, optimizer) group.
 
@@ -55,6 +57,8 @@ def load_and_select_runs(
         before (str | None): "YYYY-MM-DD" — keep only runs started on or before.
         tags (dict | None): Arbitrary tag key/value pairs; only runs that have
             all specified tags with matching values are included.
+        per_seed (bool): Select one run per (testproblem, optimizer, random_seed)
+            instead, for seed aggregation (see aggregate_seeds()).
 
     Returns:
         list[dict]: Selected run metadata dicts, one per (testproblem, optimizer)
@@ -137,8 +141,10 @@ def load_and_select_runs(
 
     runs_df = runs_df.dropna(subset=needed)
 
-    # Strategy selection: one run per (testproblem, optimizer) group
+    # Strategy selection: one run per (testproblem, optimizer[, seed]) group
     group_cols = [tag_problem, tag_optimizer]
+    if per_seed and "params.random_seed" in runs_df.columns:
+        group_cols.append("params.random_seed")
 
     if strategy == "latest":
         selected_df = (
@@ -168,12 +174,10 @@ def load_and_select_runs(
 
         # Runs without accuracy (or in groups not covered above)
         if has_acc:
-            covered = set(
-                zip(acc_best[tag_problem], acc_best[tag_optimizer])
-            )
+            covered = set(zip(*(acc_best[c] for c in group_cols)))
             no_acc_mask = ~(
                 runs_df.apply(
-                    lambda r: (r[tag_problem], r[tag_optimizer]) in covered,
+                    lambda r: tuple(r[c] for c in group_cols) in covered,
                     axis=1
                 )
             )
@@ -247,11 +251,14 @@ def _rows_to_run_dicts(df):
             "random_seed":       param("random_seed", cast=int),
             "lr_sched_epochs":   _parse_json_param(param("lr_sched_epochs")),
             "lr_sched_factors":  _parse_json_param(param("lr_sched_factors")),
+            "lr_schedule":       _parse_json_param(param("lr_schedule")),
             "hparams":           hparams,
             "final_test_loss":   metric("final_test_loss"),
             "final_test_accuracy": metric("final_test_accuracy"),
             "best_test_loss":    metric("best_test_loss"),
             "best_test_accuracy": metric("best_test_accuracy"),
+            **{k: metric(k) for k in _COST_KEYS},
+            "status":            row.get("tags.torchobs.status") or "",
             "start_time":        start_time,
             "run_datetime":      row.get("tags.torchobs.run_datetime", ""),
         })
@@ -329,6 +336,120 @@ def load_run_timeseries(run_id):
 
 
 # ---------------------------------------------------------------------------
+# Seed aggregation
+# ---------------------------------------------------------------------------
+
+_SERIES_KEYS = ("train_losses", "test_losses", "train_accuracies", "test_accuracies",
+                "minibatch_train_losses")
+_SUMMARY_KEYS = ("final_test_loss", "final_test_accuracy", "best_test_loss",
+                 "best_test_accuracy")
+# Cost metrics (wall-clock ones only mean something for runs that did not
+# share the device with other jobs).
+_COST_KEYS = ("train_time_s", "opt_step_ms", "peak_memory_mb", "optimizer_state_mb")
+
+
+def _mean_std(values):
+    vals = [v for v in values if v is not None and np.isfinite(v)]
+    if not vals:
+        return None, None
+    arr = np.asarray(vals, dtype=float)
+    return float(arr.mean()), float(arr.std(ddof=1)) if len(arr) > 1 else 0.0
+
+
+def aggregate_seeds(run_metas, timeseries_by_run_id):
+    """Average runs of the same (testproblem, optimizer) over random seeds.
+
+    Args:
+        run_metas (list[dict]): Per-seed runs, e.g. from
+            load_and_select_runs(..., per_seed=True).
+        timeseries_by_run_id (dict): {run_id: timeseries} for those runs.
+
+    Returns:
+        (agg_metas, agg_timeseries): one meta per (testproblem, optimizer) with
+        the usual keys holding seed means, plus ``<key>_std`` (sample std,
+        0 for a single seed), ``n_seeds``, ``seeds`` and ``run_ids``. Its
+        ``run_id`` is ``"mean:<testproblem>:<optimizer>"``. Each time series is
+        the element-wise mean over seeds, truncated to the shortest run, with
+        the std in ``<series>_std``. NaN/inf values (diverged runs) are ignored
+        in the mean; ``n_diverged`` counts runs whose final test loss is not
+        finite.
+    """
+    groups = defaultdict(list)
+    for r in run_metas:
+        groups[(r["testproblem"], r["optimizer"])].append(r)
+
+    agg_metas, agg_ts = [], {}
+    for (problem, optimizer), runs in groups.items():
+        runs = sorted(runs, key=lambda r: (r["random_seed"] is None, r["random_seed"]))
+        meta = dict(runs[0])
+        meta["run_id"] = f"mean:{problem}:{optimizer}"
+        meta["n_seeds"] = len(runs)
+        meta["seeds"] = [r["random_seed"] for r in runs]
+        meta["run_ids"] = [r["run_id"] for r in runs]
+        meta["n_diverged"] = sum(
+            1 for r in runs
+            if r["final_test_loss"] is None or not np.isfinite(r["final_test_loss"])
+        )
+        if any(r["hparams"] != runs[0]["hparams"] or r["learning_rate"] != runs[0]["learning_rate"]
+               for r in runs):
+            print(f"Warning: {optimizer} on {problem}: seeds have different "
+                  "hyperparameters; averaging anyway.")
+        for key in _SUMMARY_KEYS + _COST_KEYS:
+            meta[key], meta[f"{key}_std"] = _mean_std([r.get(key) for r in runs])
+
+        series = {}
+        for key in _SERIES_KEYS:
+            curves = [timeseries_by_run_id.get(r["run_id"], {}).get(key) for r in runs]
+            curves = [c for c in curves if c]
+            if not curves:
+                continue
+            n = min(len(c) for c in curves)
+            arr = np.array([[np.nan if v is None else v for v in c[:n]] for c in curves],
+                           dtype=float)
+            arr[~np.isfinite(arr)] = np.nan
+            with np.errstate(all="ignore"), _warnings_suppressed():
+                mean = np.nanmean(arr, axis=0)
+                std = (np.nanstd(arr, axis=0, ddof=1) if len(curves) > 1
+                       else np.zeros(n))
+            series[key] = [None if np.isnan(v) else float(v) for v in mean]
+            series[f"{key}_std"] = [0.0 if np.isnan(v) else float(v) for v in std]
+        agg_metas.append(meta)
+        agg_ts[meta["run_id"]] = series
+    return agg_metas, agg_ts
+
+
+class _warnings_suppressed:
+    def __enter__(self):
+        import warnings
+        self._ctx = warnings.catch_warnings()
+        self._ctx.__enter__()
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+
+    def __exit__(self, *exc):
+        return self._ctx.__exit__(*exc)
+
+
+def write_summary_csv(run_metas, output_file):
+    """Write one row per (testproblem, optimizer[, seed]) with final/best metrics."""
+    cols = ["testproblem", "optimizer", "n_seeds", "seeds", "learning_rate", "lr_schedule"]
+    for key in _SUMMARY_KEYS + _COST_KEYS:
+        cols += [key, f"{key}_std"]
+    cols += ["n_diverged", "run_ids"]
+    rows = []
+    for r in sorted(run_metas, key=lambda x: (x["testproblem"] or "", x["optimizer"] or "")):
+        row = {c: r.get(c) for c in cols}
+        row["lr_schedule"] = _schedule_str(r)
+        row["n_seeds"] = r.get("n_seeds", 1)
+        row["seeds"] = " ".join(map(str, r.get("seeds", [r.get("random_seed")])))
+        row["run_ids"] = " ".join(r.get("run_ids", [r["run_id"]]))
+        rows.append(row)
+    os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
+    pd.DataFrame(rows, columns=cols).to_csv(output_file, index=False)
+    print(f"Summary CSV saved to: {output_file}")
+    return output_file
+
+
+# ---------------------------------------------------------------------------
 # HTML report generation
 # ---------------------------------------------------------------------------
 
@@ -352,6 +473,52 @@ def _optimizer_color_map(run_metas, optimizer_order=None):
         ordered = sorted(present)
     return {opt: _PLOTLY_COLORS[i % len(_PLOTLY_COLORS)]
             for i, opt in enumerate(ordered)}
+
+
+def _rgba(hex_color, alpha):
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+def _add_std_band(fig, ts, key, color, optimizer, row, col, scale=1.0):
+    """Shaded mean ± std band for seed-aggregated series (no-op otherwise)."""
+    std = ts.get(f"{key}_std")
+    mean = ts.get(key)
+    if not std or not mean or not any(std):
+        return
+    x = list(range(len(mean)))
+    upper = [None if m is None else (m + s_) * scale for m, s_ in zip(mean, std)]
+    lower = [None if m is None else (m - s_) * scale for m, s_ in zip(mean, std)]
+    fig.add_trace(go.Scatter(x=x, y=upper, mode="lines", line=dict(width=0),
+                             legendgroup=optimizer, showlegend=False, hoverinfo="skip"),
+                  row=row, col=col)
+    fig.add_trace(go.Scatter(x=x, y=lower, mode="lines", line=dict(width=0),
+                             fill="tonexty", fillcolor=_rgba(color, 0.18),
+                             legendgroup=optimizer, showlegend=False, hoverinfo="skip"),
+                  row=row, col=col)
+
+
+def _schedule_str(run_meta):
+    """Short LR-schedule description for tables (handles pre-schedule runs)."""
+    from torchobs.pytorch.runners.lr_schedules import lr_schedule_to_str, normalize_lr_schedule
+    spec = run_meta.get("lr_schedule")
+    try:
+        if not isinstance(spec, dict):
+            spec = normalize_lr_schedule(None, run_meta.get("lr_sched_epochs"),
+                                         run_meta.get("lr_sched_factors"))
+        return lr_schedule_to_str(normalize_lr_schedule(spec))
+    except (ValueError, TypeError):
+        return "?"
+
+
+def _pm(mean, std, fmt, scale=1.0):
+    """Format 'mean ± std' (std omitted when absent)."""
+    if mean is None:
+        return "—"
+    if std is None:
+        return format(mean * scale, fmt)
+    return f"{format(mean * scale, fmt)} ± {format(std * scale, fmt)}"
 
 
 def _format_hparams(hparams):
@@ -379,20 +546,27 @@ def create_run_summary_table(run_metas):
     # Discover all HP keys present across all runs
     all_hp_keys = sorted({k for r in run_metas for k in r["hparams"]})
 
+    aggregated = any("n_seeds" in r for r in run_metas)
     headers = (
-        ["Run ID", "Optimizer", "Problem", "LR", "Epochs"]
+        ["Run ID", "Optimizer", "Problem", "LR", "LR schedule", "Epochs"]
+        + (["Seeds"] if aggregated else [])
         + all_hp_keys
         + ["Final Test Loss", "Final Test Acc (%)", "Date (UTC)"]
     )
 
     rows = defaultdict(list)
     for r in sorted(run_metas, key=lambda x: (x["testproblem"] or "", x["optimizer"] or "")):
-        rows["Run ID"].append(r["run_id"][:8])  # short ID
+        rows["Run ID"].append(r["run_id"][:8] if "n_seeds" not in r else "mean")
         rows["Optimizer"].append(r["optimizer"] or "")
         rows["Problem"].append(r["testproblem"] or "")
         rows["LR"].append(
             f"{r['learning_rate']:.2e}" if r["learning_rate"] is not None else "")
+        rows["LR schedule"].append(_schedule_str(r))
         rows["Epochs"].append(str(r["num_epochs"]) if r["num_epochs"] is not None else "")
+        if aggregated:
+            seeds = ",".join(map(str, r.get("seeds", [])))
+            div = f" ({r['n_diverged']} diverged)" if r.get("n_diverged") else ""
+            rows["Seeds"].append(f"{r.get('n_seeds', 1)}: {seeds}{div}")
         for k in all_hp_keys:
             val = r["hparams"].get(k)
             if val is None:
@@ -401,11 +575,10 @@ def create_run_summary_table(run_metas):
                 rows[k].append(f"{val:.3g}")
             else:
                 rows[k].append(str(val))
-        loss = r["final_test_loss"]
-        rows["Final Test Loss"].append(f"{loss:.4f}" if loss is not None else "—")
-        acc = r["final_test_accuracy"]
+        rows["Final Test Loss"].append(
+            _pm(r["final_test_loss"], r.get("final_test_loss_std"), ".4f"))
         rows["Final Test Acc (%)"].append(
-            f"{acc * 100:.2f}" if acc is not None else "—")
+            _pm(r["final_test_accuracy"], r.get("final_test_accuracy_std"), ".2f", 100))
         rows["Date (UTC)"].append(r.get("run_datetime", "")[:19])  # trim seconds
 
     fig = go.Figure(data=[go.Table(
@@ -499,13 +672,18 @@ def create_learning_curve_figures(run_metas, timeseries_by_run_id, optimizer_ord
             hp_str = _format_hparams(run_meta["hparams"])
             lr = run_meta["learning_rate"]
             lr_str = f"lr={lr:.2e}" if lr is not None else ""
-            legend_label = optimizer
-            hover_extra = "<br>".join(filter(None, [lr_str, hp_str]))
+            if _schedule_str(run_meta) != "constant":
+                lr_str += f" ({_schedule_str(run_meta)})"
+            n_seeds = run_meta.get("n_seeds")
+            legend_label = f"{optimizer} (n={n_seeds})" if n_seeds else optimizer
+            seeds_str = f"mean ± std of {n_seeds} seeds" if n_seeds else ""
+            hover_extra = "<br>".join(filter(None, [seeds_str, lr_str, hp_str]))
             if hover_extra:
                 hover_extra = f"<br><i>{hover_extra}</i>"
 
             # --- Test Loss (row 1, col 1) ---
             if has_test_loss and "test_losses" in ts:
+                _add_std_band(fig, ts, "test_losses", color, optimizer, 1, 1, 1.0)
                 epochs = list(range(len(ts["test_losses"])))
                 fig.add_trace(
                     go.Scatter(
@@ -527,6 +705,7 @@ def create_learning_curve_figures(run_metas, timeseries_by_run_id, optimizer_ord
 
             # --- Test Accuracy (row 1, col 2) ---
             if has_test_accuracy and "test_accuracies" in ts:
+                _add_std_band(fig, ts, "test_accuracies", color, optimizer, 1, 2, 100.0)
                 epochs = list(range(len(ts["test_accuracies"])))
                 accs = [a * 100 if a is not None else None
                         for a in ts["test_accuracies"]]
@@ -550,6 +729,7 @@ def create_learning_curve_figures(run_metas, timeseries_by_run_id, optimizer_ord
 
             # --- Train Loss (row 2, col 1) ---
             if has_train_loss and "train_losses" in ts:
+                _add_std_band(fig, ts, "train_losses", color, optimizer, 2, 1, 1.0)
                 epochs = list(range(len(ts["train_losses"])))
                 fig.add_trace(
                     go.Scatter(
@@ -571,6 +751,7 @@ def create_learning_curve_figures(run_metas, timeseries_by_run_id, optimizer_ord
 
             # --- Train Accuracy (row 2, col 2) ---
             if has_train_accuracy and "train_accuracies" in ts:
+                _add_std_band(fig, ts, "train_accuracies", color, optimizer, 2, 2, 100.0)
                 epochs = list(range(len(ts["train_accuracies"])))
                 accs = [a * 100 if a is not None else None
                         for a in ts["train_accuracies"]]
@@ -646,8 +827,12 @@ def create_comparison_bar_figure(run_metas, optimizer_order=None):
         color = color_map.get(optimizer, _PLOTLY_COLORS[0])
         accs   = []
         losses = []
+        acc_err = []
+        loss_err = []
         for tp in testproblems:
             r = index.get((tp, optimizer))
+            acc_err.append((r.get("best_test_accuracy_std") or 0) * 100 if r else 0)
+            loss_err.append((r.get("best_test_loss_std") or 0) if r else 0)
             accs.append(
                 (r["best_test_accuracy"] * 100) if r and r["best_test_accuracy"] is not None else 0
             )
@@ -659,12 +844,14 @@ def create_comparison_bar_figure(run_metas, optimizer_order=None):
             fig.add_trace(
                 go.Bar(x=testproblems, y=accs, name=optimizer,
                        legendgroup=optimizer, showlegend=True,
+                       error_y=dict(type="data", array=acc_err, visible=any(acc_err)),
                        marker=dict(color=color)),
                 row=1, col=1,
             )
             fig.add_trace(
                 go.Bar(x=testproblems, y=losses, name=optimizer,
                        legendgroup=optimizer, showlegend=False,
+                       error_y=dict(type="data", array=loss_err, visible=any(loss_err)),
                        marker=dict(color=color)),
                 row=1, col=2,
             )
@@ -672,6 +859,7 @@ def create_comparison_bar_figure(run_metas, optimizer_order=None):
             fig.add_trace(
                 go.Bar(x=testproblems, y=losses, name=optimizer,
                        legendgroup=optimizer, showlegend=True,
+                       error_y=dict(type="data", array=loss_err, visible=any(loss_err)),
                        marker=dict(color=color)),
                 row=1, col=1,
             )
@@ -717,15 +905,21 @@ def print_summary(run_metas, optimizer_order=None):
             loss = r["final_test_loss"]
             lr   = r["learning_rate"]
             hp_str = _format_hparams(r["hparams"])
-            acc_str  = f"{acc * 100:.2f}%" if acc is not None else "n/a"
-            loss_str = f"{loss:.4f}"        if loss is not None else "n/a"
+            acc_str  = (_pm(acc, r.get("final_test_accuracy_std"), ".2f", 100) + "%"
+                        if acc is not None else "n/a")
+            loss_str = _pm(loss, r.get("final_test_loss_std"), ".4f") if loss is not None else "n/a"
             lr_str   = f"{lr:.2e}"          if lr is not None else "n/a"
             print(f"  {r['optimizer']:<16} acc={acc_str:<10} loss={loss_str:<12} "
                   f"lr={lr_str:<10} {hp_str}")
-            print(f"  {'':16} run_id={r['run_id'][:8]}  {r.get('run_datetime','')[:19]}")
+            if "n_seeds" in r:
+                print(f"  {'':16} mean of {r['n_seeds']} seeds {r['seeds']}"
+                      + (f", {r['n_diverged']} diverged" if r.get("n_diverged") else ""))
+            else:
+                print(f"  {'':16} run_id={r['run_id'][:8]}  {r.get('run_datetime','')[:19]}")
 
 
-def generate_html_report(run_metas, timeseries_by_run_id, output_file, optimizer_order=None):
+def generate_html_report(run_metas, timeseries_by_run_id, output_file, optimizer_order=None,
+                         aggregate=None):
     """Generate a self-contained HTML report.
 
     Args:
@@ -734,6 +928,8 @@ def generate_html_report(run_metas, timeseries_by_run_id, output_file, optimizer
         output_file (str): Output file path.
         optimizer_order (list[str] | None): Desired optimizer display order.
             When provided, optimizers appear in this order in charts and tables.
+        aggregate (dict | None): Result of ``torchobs.aggregate.aggregate_scores``;
+            adds a "Scores across problems" section.
     """
     print("Generating run summary table...")
     summary_fig = create_run_summary_table(run_metas)
@@ -791,6 +987,24 @@ def generate_html_report(run_metas, timeseries_by_run_id, output_file, optimizer
     parts.append('<div class="plot-container">')
     parts.append(comparison_fig.to_html(full_html=False, include_plotlyjs=False))
     parts.append('</div>')
+
+    if aggregate is not None and not aggregate["summary"].empty:
+        from torchobs.aggregate import create_aggregate_figures
+        color_map = _optimizer_color_map(run_metas, optimizer_order)
+        parts.append(f'<h2>Scores Across {len(aggregate["problems"])} Problems</h2>')
+        note = ("Rank 1 = best (best test accuracy, or best test loss where a problem has "
+                "no accuracy; a run without a finite result ranks last; a run that diverged "
+                "after a good epoch keeps that value, counted in diverged_runs). Normalized score: "
+                "1 = best, 0 = worst optimizer on the problem. Speed: epochs until the test "
+                f"curve reaches the best value of {aggregate['baseline']}.")
+        if aggregate["dropped"]:
+            note += " Dropped (missing runs): " + "; ".join(
+                f"{p} ({why})" for p, why in aggregate["dropped"].items()) + "."
+        parts.append(f'<p>{note}</p>')
+        for _, fig in create_aggregate_figures(aggregate, color_map):
+            parts.append('<div class="plot-container">')
+            parts.append(fig.to_html(full_html=False, include_plotlyjs=False))
+            parts.append('</div>')
 
     parts.append('<h2>Learning Curves by Test Problem</h2>')
     for _, fig in lc_figures:

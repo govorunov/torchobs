@@ -16,10 +16,12 @@ If no config file is specified, uses 'benchmark_config.yaml' by default.
 
 import importlib
 import os
+import sys
 import yaml
 import torch.optim as optim
 from datetime import datetime
 from torchobs.pytorch.runners import StandardRunner
+from torchobs.pytorch.runners.lr_schedules import normalize_lr_schedule
 
 
 def load_config(config_file):
@@ -58,6 +60,10 @@ def get_optimizer_class(optimizer_name, optimizer_class_path=None):
         # Use custom import path from config
         try:
             module_path, class_name = optimizer_class_path.rsplit('.', 1)
+            # Allow optimizers in local modules relative to the working directory
+            # (e.g. 'experiments.my_optim.MyOptim'), as `python -m` would.
+            if os.getcwd() not in sys.path:
+                sys.path.append(os.getcwd())
             module = importlib.import_module(module_path)
             optimizer_class = getattr(module, class_name)
             return optimizer_class
@@ -124,17 +130,24 @@ def get_problem_settings(problem_config, global_config):
         Dictionary of settings for the problem, including:
         - 'num_epochs': number of training epochs
         - 'batch_size': mini-batch size
+        - 'num_workers': DataLoader workers (problem > global > None, i.e.
+          the TorchOBS default)
         - 'problem_params': extra keyword arguments forwarded to the test
           problem constructor (any keys other than 'name', 'batch_size',
-          'num_epochs').
+          'num_epochs', 'num_workers').
     """
     # Keys consumed at the benchmark level — not passed into the test problem
-    BENCHMARK_KEYS = {'name', 'batch_size', 'num_epochs'}
+    BENCHMARK_KEYS = {'name', 'batch_size', 'num_epochs', 'num_workers', 'lr_schedule'}
 
     settings = {
         'num_epochs': global_config.get('num_epochs', 10),
         'batch_size': global_config.get('batch_size', 128),
+        'num_workers': problem_config.get('num_workers', global_config.get('num_workers')),
     }
+    # A schedule on the problem entry applies to every optimizer on that problem
+    # (null = constant); see get_optimizer_settings for the precedence.
+    if 'lr_schedule' in problem_config:
+        settings['lr_schedule'] = problem_config['lr_schedule']
 
     # Override with problem-specific settings
     if 'num_epochs' in problem_config:
@@ -150,19 +163,29 @@ def get_problem_settings(problem_config, global_config):
     return settings
 
 
-def get_optimizer_settings(optimizer_config, problem_name, overrides):
+def get_optimizer_settings(optimizer_config, problem_name, overrides, global_config=None,
+                           problem_settings=None):
     """Get settings for an optimizer, applying problem-specific overrides.
 
     Args:
         optimizer_config: Optimizer configuration
         problem_name: Name of the test problem
         overrides: Problem-specific overrides from config
+        global_config: Global configuration; ``global.lr_schedule`` is the
+            default schedule for optimizers that don't set their own.
+        problem_settings: Result of get_problem_settings (or the raw problem
+            entry); its ``lr_schedule``, if present, applies to all optimizers.
 
     Returns:
-        Dictionary with 'learning_rate', 'lr_sched_epochs', 'lr_sched_factors', and 'params'
+        Dictionary with 'learning_rate', 'lr_schedule' (normalized spec),
+        'lr_sched_epochs'/'lr_sched_factors' (step schedules only), 'params'
+        and 'problem_params'.
+
+    LR schedule precedence: overrides.<problem>.<optimizer> > test problem entry
+    > optimizer entry > global default. An explicit ``null`` means constant.
     """
     # Known special parameters that should not be passed to optimizer
-    SPECIAL_PARAMS = {'name', 'optimizer_class', 'learning_rate', 'lr_schedule'}
+    SPECIAL_PARAMS = {'name', 'optimizer_class', 'learning_rate', 'lr_schedule', 'problem_params'}
 
     # Start with base optimizer config - copy all params
     all_params = dict(optimizer_config)
@@ -170,17 +193,18 @@ def get_optimizer_settings(optimizer_config, problem_name, overrides):
     # Extract learning rate
     learning_rate = all_params.pop('learning_rate')
 
-    # Extract learning rate schedule if present
+    # Learning rate schedule: optimizer entry, else the global default
     lr_schedule = all_params.pop('lr_schedule', None)
-    lr_sched_epochs = None
-    lr_sched_factors = None
-    if lr_schedule:
-        lr_sched_epochs = lr_schedule.get('epochs')
-        lr_sched_factors = lr_schedule.get('factors')
+    if lr_schedule is None:
+        lr_schedule = (global_config or {}).get('lr_schedule')
+    if problem_settings and 'lr_schedule' in problem_settings:
+        lr_schedule = problem_settings['lr_schedule']
 
     # Remove other special params
     all_params.pop('name', None)
     all_params.pop('optimizer_class', None)
+    # Test-problem constructor params specific to this optimizer (e.g. dropout)
+    problem_params = dict(all_params.pop('problem_params', None) or {})
 
     # Apply problem-specific overrides
     if problem_name in overrides:
@@ -192,22 +216,27 @@ def get_optimizer_settings(optimizer_config, problem_name, overrides):
             if 'learning_rate' in override:
                 learning_rate = override['learning_rate']
 
-            # Override lr_schedule if specified
+            if 'problem_params' in override:
+                problem_params.update(override['problem_params'] or {})
+
+            # Override lr_schedule if specified (null = constant)
             if 'lr_schedule' in override:
-                lr_sched = override['lr_schedule']
-                lr_sched_epochs = lr_sched.get('epochs')
-                lr_sched_factors = lr_sched.get('factors')
+                lr_schedule = override['lr_schedule']
 
             # Override other parameters (excluding special ones)
             for key, value in override.items():
                 if key not in SPECIAL_PARAMS:
                     all_params[key] = value
 
+    lr_schedule = normalize_lr_schedule(lr_schedule)
+    is_step = lr_schedule['type'] == 'step'
     return {
         'learning_rate': learning_rate,
-        'lr_sched_epochs': lr_sched_epochs,
-        'lr_sched_factors': lr_sched_factors,
-        'params': all_params  # All other optimizer parameters
+        'lr_schedule': lr_schedule,
+        'lr_sched_epochs': lr_schedule['epochs'] if is_step else None,
+        'lr_sched_factors': lr_schedule['factors'] if is_step else None,
+        'params': all_params,  # All other optimizer parameters
+        'problem_params': problem_params,  # Merged over the problem's own params
     }
 
 
@@ -249,7 +278,7 @@ def run_single_benchmark(problem_name, problem_settings, optimizer_config,
 
         # Get optimizer settings with overrides
         optimizer_settings = get_optimizer_settings(
-            optimizer_config, problem_name, overrides
+            optimizer_config, problem_name, overrides, global_config, problem_settings
         )
 
         # Create hyperparameters specification
@@ -259,7 +288,7 @@ def run_single_benchmark(problem_name, problem_settings, optimizer_config,
         )
 
         # Create StandardRunner
-        runner = StandardRunner(optimizer_class, hyperparams_spec)
+        runner = StandardRunner(optimizer_class, hyperparams_spec, optimizer_name=optimizer_name)
 
         # Prepare run parameters
         run_params = {
@@ -269,6 +298,7 @@ def run_single_benchmark(problem_name, problem_settings, optimizer_config,
             'learning_rate': optimizer_settings['learning_rate'],
             'lr_sched_epochs': optimizer_settings['lr_sched_epochs'],
             'lr_sched_factors': optimizer_settings['lr_sched_factors'],
+            'lr_schedule': optimizer_settings['lr_schedule'],
             'random_seed': random_seed if random_seed is not None else get_seeds(global_config)[0],
             'data_dir': global_config.get('data_dir'),
             'output_dir': global_config.get('output_dir', './results'),
@@ -277,7 +307,14 @@ def run_single_benchmark(problem_name, problem_settings, optimizer_config,
             'no_logs': False,
             'experiment': experiment,
             'run_tags': run_tags,
-            'problem_params': problem_settings.get('problem_params', {}),
+            'wandb_settings': global_config.get('wandb'),
+            'checkpoint_dir': global_config.get('checkpoint_dir'),
+            'num_workers': problem_settings.get('num_workers'),
+            'stop_on_divergence': global_config.get('stop_on_divergence', True),
+            'problem_params': {
+                **problem_settings.get('problem_params', {}),
+                **optimizer_settings.get('problem_params', {}),
+            },
         }
 
         # Add optimizer parameters as **kwargs
@@ -289,13 +326,12 @@ def run_single_benchmark(problem_name, problem_settings, optimizer_config,
         print(f"Learning Rate: {optimizer_settings['learning_rate']}")
         print(f"Batch Size: {problem_settings['batch_size']}")
         print(f"Epochs: {problem_settings['num_epochs']}")
-        if optimizer_settings['lr_sched_epochs']:
-            print(f"LR Schedule: epochs={optimizer_settings['lr_sched_epochs']}, "
-                  f"factors={optimizer_settings['lr_sched_factors']}")
+        if optimizer_settings['lr_schedule']['type'] != 'constant':
+            print(f"LR Schedule: {optimizer_settings['lr_schedule']}")
         if optimizer_settings['params']:
             print(f"Optimizer Parameters: {optimizer_settings['params']}")
-        if problem_settings.get('problem_params'):
-            print(f"Problem Parameters: {problem_settings['problem_params']}")
+        if run_params['problem_params']:
+            print(f"Problem Parameters: {run_params['problem_params']}")
         print()
 
         # Run the benchmark

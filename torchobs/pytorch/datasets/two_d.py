@@ -1,6 +1,8 @@
 """Two-D dataset for TorchOBS PyTorch backend."""
 
 import numpy as np
+from typing import Optional
+
 import torch
 from torch.utils.data import Dataset as TorchDataset, TensorDataset
 from .dataset import DataSet
@@ -25,7 +27,8 @@ class TwoD(DataSet):
             the train_eval and test set size. Defaults to 10,000.
         noise_level (float): Standard deviation of the data points around the mean.
             The data points are drawn from a Gaussian distribution. Defaults to 1.0.
-        num_workers (int): Number of subprocesses for data loading. Defaults to 4.
+        num_workers (int, optional): Number of subprocesses for data loading.
+            Defaults to ``config.get_num_workers()``.
 
     Attributes:
         train_loader (DataLoader): DataLoader for training data (shuffled).
@@ -47,7 +50,7 @@ class TwoD(DataSet):
         batch_size: int,
         train_size: int = 10000,
         noise_level: float = 1.0,
-        num_workers: int = 4
+        num_workers: Optional[int] = None
     ):
         """Creates a new TwoD dataset instance.
 

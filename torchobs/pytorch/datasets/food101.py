@@ -1,5 +1,7 @@
 """Food101 dataset for TorchOBS PyTorch backend."""
 
+from typing import Optional
+
 import torch
 import torchvision
 import torchvision.transforms as transforms
@@ -64,7 +66,8 @@ class Food101(DataSet):
             data. Defaults to True.
         train_eval_size (int, optional): Number of training examples to use for
             evaluation during training. Defaults to 25,250 (size of test set).
-        num_workers (int): Number of subprocesses for data loading. Defaults to 4.
+        num_workers (int, optional): Number of subprocesses for data loading.
+            Defaults to ``config.get_num_workers()``.
         target_size (int): Target image side length after cropping. Defaults to
             224 (suitable for VGG-style networks). Use 96 for ViT-Micro.
 
@@ -85,7 +88,7 @@ class Food101(DataSet):
         batch_size: int,
         data_augmentation: bool = True,
         train_eval_size: int = 25250,
-        num_workers: int = 4,
+        num_workers: Optional[int] = None,
         target_size: int = 224,
     ):
         """Creates a new Food-101 dataset instance.

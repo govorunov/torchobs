@@ -62,6 +62,19 @@ The following tests are skipped by default:
 
 ---
 
+## Differences from DeepOBS Test Problems
+
+TorchOBS models carry no built-in regularization. DeepOBS (TensorFlow) added an
+L2 penalty to the loss on some problems:
+- 3c3d: 0.002;
+- All-CNN-C: 5e-4;
+- Wide ResNets: 5e-4.
+
+Its All-CNN-C used dropout 0.2 (input) and 0.5 (conv blocks); TorchOBS defaults to 0.1 / 0.3.
+In TorchOBS, regularization comes from the optimizer's (decoupled) `weight_decay`. So
+results on these problems are comparable with the DeepOBS baselines only
+approximately. The DeepOBS epoch budgets also differ from many example configs.
+
 ## Data Augmentation Randomness
 
 **Issue**: Random crops and flips may produce slightly different results across runs.
@@ -154,16 +167,9 @@ for i, batch in enumerate(train_loader):
 - Process hanging
 - "Too many open files" error
 
-**Solution**: Set `num_workers=0` in dataset configuration:
-```python
-# In dataset implementation
-self.train_loader = DataLoader(
-    dataset,
-    batch_size=batch_size,
-    shuffle=True,
-    num_workers=0  # or 2-4 on Linux
-)
-```
+**Solution**: Lower the number of workers: `num_workers: 0` in the YAML
+`global` section (or per test problem), `torchobs benchmark ... --num-workers 0`,
+or `torchobs.pytorch.config.set_num_workers(0)` in Python before `set_up()`.
 
 ### Deterministic Operations
 

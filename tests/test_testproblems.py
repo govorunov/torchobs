@@ -361,11 +361,11 @@ class TestProblemReproducibility:
 
         set_seed(42)
         batch = next(iter(problem.train_loader))
-        output1 = problem.model(batch[0])
+        output1 = problem.model(batch[0].to(problem.device))
 
         set_seed(42)
         batch = next(iter(problem.train_loader))
-        output2 = problem.model(batch[0])
+        output2 = problem.model(batch[0].to(problem.device))
 
         assert torch.allclose(output1, output2)
 

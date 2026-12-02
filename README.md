@@ -155,7 +155,49 @@ Any optimizer can get the model structure the same way: if the class defines a
 classmethod `param_groups_from_model(model)`, the runner passes its result to the
 constructor instead of `model.parameters()`.
 
-### 7. Multiple Seeds
+### 7. Learning-Rate Schedules
+
+Set `lr_schedule` in `global` (default for everything), on an optimizer, on a
+test problem (applies to every optimizer on that problem), or in a problem
+override. Precedence: `overrides.<problem>.<optimizer>` > test problem >
+optimizer > global; `null` means constant. The schedule multiplies each
+parameter group's initial lr and is applied every optimizer step:
+
+```yaml
+global:
+  lr_schedule: {type: cosine, warmup_epochs: 1, min_factor: 0.01}   # default for all
+
+optimizers:
+  - name: AdamW
+    learning_rate: 0.001
+    lr_schedule: {type: linear, warmup_steps: 500}                    # own schedule
+
+test_problems:
+  - name: quadratic_deep
+    lr_schedule: null                                                  # constant, all optimizers
+
+overrides:
+  cifar100_wrn404:
+    AdamW:
+      lr_schedule: {epochs: [30, 40], factors: [0.1, 0.01]}            # step (legacy format)
+```
+
+| `type` | Parameters | Multiplier |
+|---|---|---|
+| `constant` | - | 1 (default) |
+| `step` | `epochs`, `factors` | `factors[i]` from the start of epoch `epochs[i]` (absolute, as in DeepOBS) |
+| `cosine` | `min_factor` (0) | cosine from 1 to `min_factor` over the run, after warmup |
+| `linear` | `min_factor` (0) | linear from 1 to `min_factor`, after warmup |
+| `exponential` | `gamma` | `gamma ** epoch` (fractional epochs) |
+| `torch` | `class`, `kwargs`, `interval` (`step`/`epoch`) | any `torch.optim.lr_scheduler` class; string kwargs `"{total_steps}"`, `"{steps_per_epoch}"`, `"{num_epochs}"` are filled in |
+
+All types except `torch` accept `warmup_epochs` (float) or `warmup_steps` (int),
+plus `warmup_start_factor` (default 0). The schedule is recorded in the run JSON
+(`lr_schedule`), the MLflow params and the wandb config. The lr is logged per
+epoch (`lr`) and per logged minibatch in wandb (`minibatch_lr`), and shown in
+`torchobs analyze` tables. The schedule also appears in the run folder name.
+
+### 8. Multiple Seeds
 
 ```yaml
 global:
@@ -163,8 +205,75 @@ global:
 ```
 
 or `torchobs benchmark config.yaml --seeds 42,43,44`. Every
-(problem, optimizer) pair runs once per seed. Note: `torchobs analyze` still
-reports one run per (problem, optimizer); seed aggregation is not implemented yet.
+(problem, optimizer) pair runs once per seed. To report mean ± std over seeds:
+
+```bash
+torchobs analyze --experiment my_exp --average-seeds --csv results/summary.csv
+```
+
+`--average-seeds` selects one run per (problem, optimizer, seed) with the chosen
+`--strategy`, then averages: learning curves show the mean with a ±1 std band,
+bar charts get error bars, and tables show `mean ± std` and the seeds used.
+Runs whose final loss is NaN/inf are counted as diverged and left out of the
+means (their best value before diverging still counts toward "best" metrics). The HTML report is always written (`--output`); `--csv FILE` additionally
+writes the summary table as CSV, e.g. for paper tables (with or without averaging).
+
+### 9. Optimizer-Specific Problem Settings
+
+Test-problem constructor arguments (e.g. `dropout`) are normally set per
+problem. An override can change them for one optimizer only:
+
+```yaml
+overrides:
+  ptb_lstm:
+    MyOptimizer:
+      learning_rate: 1.0e-04
+      problem_params:
+        dropout: 0.0
+```
+
+The effective problem parameters are recorded in the run JSON
+(`problem_params`), as MLflow params (`pp_*`) and in the wandb config.
+
+**Label noise.** Two problem params work on every classification problem
+(they are handled by the runner, not the test problem):
+
+```yaml
+test_problems:
+- name: cifar10_3c3d
+  label_noise: 0.4       # 40% of training labels -> a random other class
+  label_noise_seed: 0    # default 0; independent of the run's random seed
+```
+
+The corrupted labels are fixed for the whole run and depend only on
+`label_noise_seed`, so every optimizer and seed trains on the same noisy set.
+Test and train-eval data keep their clean labels. Use a separate `experiment`
+and `output_dir` for noisy runs: the run JSON path and `analyze` group by
+problem name, not by problem params.
+
+### 10. Weights & Biases
+
+Runs are always tracked in MLflow. To also log them to
+[wandb](https://wandb.ai), install the extra (`pip install "torchobs[wandb]"`),
+log in (`wandb login` or `WANDB_API_KEY`), and enable it in the config:
+
+```yaml
+global:
+  wandb:
+    enabled: true
+    project: my-project
+    entity: null           # optional
+    mode: online           # online | offline | disabled
+    group: null            # default: the MLflow experiment name
+    log_histograms: true   # 1-D tensors named *_hist in optimizer param groups
+```
+
+or on the command line: `--wandb --wandb-project my-project [--wandb-mode offline]`
+(`--no-wandb` turns it off). Each run is named `<optimizer>__<problem>__s<seed>`,
+grouped by experiment, with the problem as job type. Epoch metrics use `epoch`
+as their x-axis, and the config holds all hyperparameters (`hp_*`), problem
+params (`pp_*`) and the MLflow run id. If wandb can't start, a warning is printed
+and the run continues with MLflow only.
 
 **Using pytorch-optimizer package** (already included):
 
@@ -189,6 +298,66 @@ optimizers:
 ```
 
 That's it! TorchOBS will run your benchmarks and generate an interactive HTML report with all results.
+
+### 11. Long Runs: Checkpoints, Divergence, Workers, Cost Metrics
+
+```yaml
+global:
+  checkpoint_dir: ./results/checkpoints   # or --checkpoint-dir DIR
+  stop_on_divergence: true                # default
+  num_workers: 2                          # DataLoader workers; or --num-workers N
+test_problems:
+  - name: food101_vit_micro
+    num_workers: 4                        # per-problem value
+```
+
+- **Checkpoints.** With `checkpoint_dir`, every run saves model, optimizer,
+  schedule position and metric history after each epoch (atomic write) and
+  deletes the file when it finishes. Starting the same run again (same
+  problem, optimizer name, hyperparameters, schedule, seed, epochs, batch size,
+  problem params, experiment and workers) resumes after the last finished
+  epoch and continues the same MLflow (and wandb) run. A checkpoint written
+  with other settings is ignored. Each epoch reseeds the RNGs from
+  `(seed, epoch)`, so a resumed run gives the same curves as an uninterrupted
+  one, and the data order never depends on how many random numbers an
+  optimizer draws.
+- **Divergence.** A run stops as soon as an evaluated loss or a logged
+  minibatch loss is NaN/inf. The remaining epochs are recorded as NaN, the run
+  is tagged `torchobs.status=diverged` (otherwise `finished`), its final metrics
+  are NaN and its best metrics cover the epochs before it diverged. The
+  command still exits with success.
+- **DataLoader workers.** `num_workers` (default 4; Penn Treebank always 0)
+  sets the worker processes per run; lower it when several runs share a
+  machine. It is logged as a param and is part of the run identity, because it
+  changes which worker augments which batch: keep it fixed within a comparison.
+- **Cost metrics.** Per epoch: `epoch_time` (training wall-clock),
+  `opt_step_time` (time in `optimizer.step()`; CUDA events, or wall-clock on
+  CPU; not measured on MPS) and `peak_memory_mb` (CUDA). Per run:
+  `train_time_s`, `opt_step_ms` (mean per step), `peak_memory_mb`,
+  `optimizer_state_mb` (size of the optimizer state) and `num_params`. All are
+  in the run JSON (`cost`, `epoch_times`, ...) and in MLflow. Wall-clock numbers
+  are only comparable between runs that had the device to themselves.
+- **Run names.** Runs are logged under the optimizer's config `name`, so two
+  entries with the same class (e.g. `MyOpt` and `MyOpt-noDropout`) stay apart;
+  the class is recorded as `optimizer_class`.
+
+### 12. Scores Across Problems
+
+With two or more problems and optimizers, `torchobs analyze` adds a "Scores
+across problems" section (turn off with `--no-scores`):
+
+- **rank** per problem (1 = best; best test accuracy, or best test loss where a
+  problem has no accuracy; a run without a finite result ranks last), with the
+  mean rank and number of wins;
+- **normalized score** (1 = best, 0 = worst optimizer on the problem);
+- a **performance profile** over the problems with accuracy: the fraction of
+  problems where an optimizer is within τ accuracy points of the best;
+- **speed** as in DeepOBS: the first epoch at which the test curve reaches the
+  best value of a baseline optimizer (`--baseline`, default AdamW).
+
+Problems where a compared optimizer has no run are dropped and listed. With
+`--csv FILE`, `FILE_aggregate.csv` and `FILE_per_problem.csv` are written too.
+Use `--problems` / `--optimizers` to score a subset.
 
 ## Available Test Problems
 
@@ -353,6 +522,9 @@ uv run torchobs benchmark my_config.yaml --dry-run
 uv run torchobs benchmark my_config.yaml --problems mnist_mlp cifar10_3c3d
 uv run torchobs benchmark my_config.yaml --optimizers SGD Adam
 
+# Fewer DataLoader workers, resumable runs
+uv run torchobs benchmark my_config.yaml --num-workers 2 --checkpoint-dir ./checkpoints
+
 # Get help
 uv run torchobs benchmark --help
 ```
@@ -391,6 +563,7 @@ uv run torchobs analyze --help
 Report saved to `./results/benchmark_report.html` by default. Contains:
 - Run summary table with hyperparameters
 - Optimizer comparison bar charts
+- Scores across problems (ranks, normalized scores, performance profile, speed; see §12)
 - Per-problem learning curves
 
 #### Run Management Commands
