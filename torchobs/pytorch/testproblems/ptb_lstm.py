@@ -275,6 +275,7 @@ class ptb_lstm(TestProblem):
         # Compute loss and accuracy
         loss = self._compute_loss(outputs, targets, reduction)
         accuracy = self._compute_accuracy(outputs, targets)
+        self._record_calibration(outputs, targets)
 
         return loss, accuracy
 

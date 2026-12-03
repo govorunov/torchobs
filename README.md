@@ -304,6 +304,7 @@ That's it! TorchOBS will run your benchmarks and generate an interactive HTML re
 ```yaml
 global:
   checkpoint_dir: ./results/checkpoints   # or --checkpoint-dir DIR
+  model_dir: ./results/models             # keep best + final weights
   stop_on_divergence: true                # default
   num_workers: 2                          # DataLoader workers; or --num-workers N
 test_problems:
@@ -322,6 +323,12 @@ test_problems:
   `(seed, epoch)`, so a resumed run gives the same curves as an uninterrupted
   one, and the data order never depends on how many random numbers an
   optimizer draws.
+- **Trained models.** Checkpoints are deleted at the end, so the weights are
+  lost unless `model_dir` is set. Then every run keeps
+  `<problem>__<optimizer>__s<seed>__<hash>__best.pt` (the epoch with the best
+  test accuracy, or the lowest test loss without accuracy) and `...__final.pt`
+  (not for a diverged run): `model.state_dict()` on the CPU, for metrics
+  computed later without retraining.
 - **Divergence.** A run stops as soon as an evaluated loss or a logged
   minibatch loss is NaN/inf. The remaining epochs are recorded as NaN, the run
   is tagged `torchobs.status=diverged` (otherwise `finished`), its final metrics
@@ -338,6 +345,14 @@ test_problems:
   `optimizer_state_mb` (size of the optimizer state) and `num_params`. All are
   in the run JSON (`cost`, `epoch_times`, ...) and in MLflow. Wall-clock numbers
   are only comparable between runs that had the device to themselves.
+- **Calibration.** Classification problems (including the per-token ones,
+  `ptb_lstm` and `ptb_gpt_micro`) also log the expected calibration error of
+  the test set every epoch: `test_ece` (15 equal-width confidence bins, Guo et
+  al. 2017) and `test_confidence` (mean top-class probability; above the
+  accuracy means overconfident). Summary: `final_test_ece` and
+  `best_accuracy_test_ece` (at the epoch of the best test accuracy). Both lists
+  are in the run JSON; problems without class logits (VAEs, quadratic, 2D) have
+  neither.
 - **Run names.** Runs are logged under the optimizer's config `name`, so two
   entries with the same class (e.g. `MyOpt` and `MyOpt-noDropout`) stay apart;
   the class is recorded as `optimizer_class`.

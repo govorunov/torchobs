@@ -309,6 +309,7 @@ def run_single_benchmark(problem_name, problem_settings, optimizer_config,
             'run_tags': run_tags,
             'wandb_settings': global_config.get('wandb'),
             'checkpoint_dir': global_config.get('checkpoint_dir'),
+            'model_dir': global_config.get('model_dir'),
             'num_workers': problem_settings.get('num_workers'),
             'stop_on_divergence': global_config.get('stop_on_divergence', True),
             'problem_params': {

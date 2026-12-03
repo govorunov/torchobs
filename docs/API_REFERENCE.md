@@ -813,7 +813,7 @@ Run the optimizer on a test problem. Every run is automatically logged to MLflow
 **MLflow data logged per run**:
 - **Params**: `testproblem`, `optimizer`, `batch_size`, `num_epochs`, `learning_rate`, `random_seed`, LR schedule, and all `**optimizer_hyperparams` prefixed with `hp_`
 - **Tags**: `torchobs.testproblem`, `torchobs.optimizer`, `torchobs.run_datetime`, plus any tags from `run_tags`
-- **Metrics**: per-epoch `train_loss`, `test_loss`, `train_accuracy`, `test_accuracy`; per-minibatch `minibatch_train_loss`; summary `final_test_loss`, `best_test_loss`, `final_test_accuracy`, `best_test_accuracy`
+- **Metrics**: per-epoch `train_loss`, `test_loss`, `train_accuracy`, `test_accuracy`, `test_ece`, `test_confidence` (classification); per-minibatch `minibatch_train_loss`; summary `final_test_loss`, `best_test_loss`, `final_test_accuracy`, `best_test_accuracy`, `final_test_ece`, `best_accuracy_test_ece`
 - **Artifact**: `run_data.json` — full time-series
 
 **Example**:

@@ -119,8 +119,69 @@ class TestProblem(ABC):
 
         # Compute accuracy (if applicable)
         accuracy = self._compute_accuracy(outputs, targets)
+        if accuracy is not None:
+            self._record_calibration(outputs, targets)
 
         return loss, accuracy
+
+    # --- Calibration (expected calibration error) ---------------------------------
+
+    def start_calibration(self, num_bins: int = 15) -> None:
+        """Start collecting calibration statistics of the following batches.
+
+        While collecting, every batch with an accuracy adds its predictions to
+        ``num_bins`` equal-width bins of confidence (the largest softmax
+        probability). :meth:`stop_calibration` returns the result. Problems without
+        class logits (VAEs, quadratic, 2D) record nothing.
+        """
+        self._calibration = {"num_bins": num_bins}
+
+    def stop_calibration(self) -> Optional[dict]:
+        """Stop collecting; return ``{"ece", "confidence"}`` or None if nothing was recorded.
+
+        ``ece`` is the expected calibration error: the bin-size-weighted mean of
+        |accuracy - mean confidence| over the bins (Guo et al. 2017, "On
+        calibration of modern neural networks"). ``confidence`` is the mean
+        confidence; above the accuracy means overconfident. For sequence problems
+        every predicted token counts as one prediction.
+        """
+        cal, self._calibration = getattr(self, "_calibration", None), None
+        if not cal or "count" not in cal:
+            return None
+        count, conf, correct = cal["count"], cal["conf"], cal["correct"]
+        n = count.sum()
+        ece = ((conf - correct).abs().sum() / n).item()
+        return {"ece": ece, "confidence": (conf.sum() / n).item()}
+
+    def _record_calibration(self, outputs: torch.Tensor, targets: torch.Tensor) -> None:
+        """Add a batch's predictions to the calibration bins (if collecting).
+
+        ``outputs`` are logits with the classes in the last dimension, e.g.
+        (batch, classes) or (batch, seq_len, vocab); ``targets`` are class indices
+        of the leading shape, or one-hot.
+        """
+        cal = getattr(self, "_calibration", None)
+        if (cal is None or not isinstance(outputs, torch.Tensor)
+                or not torch.is_floating_point(outputs) or outputs.dim() < 2):
+            return
+        num_classes = outputs.size(-1)
+        if targets.dim() == outputs.dim():  # one-hot
+            targets = targets.argmax(dim=-1)
+        if targets.shape != outputs.shape[:-1]:
+            return
+        probs = torch.softmax(outputs.detach().reshape(-1, num_classes).float(), dim=1)
+        conf, pred = probs.max(dim=1)
+        correct = (pred == targets.reshape(-1)).float()
+        finite = torch.isfinite(conf)  # a diverging run has NaN logits
+        conf, correct = conf[finite], correct[finite]
+        bins = torch.clamp((conf * cal["num_bins"]).long(), max=cal["num_bins"] - 1)
+        # Per-batch bin sums on the device (float32: MPS has no float64), then
+        # accumulated across batches in float64 on the CPU.
+        sums = torch.zeros(3, cal["num_bins"], device=conf.device)
+        sums.index_add_(1, bins, torch.stack([torch.ones_like(conf), conf, correct]))
+        sums = sums.cpu().double()
+        for i, key in enumerate(("count", "conf", "correct")):
+            cal[key] = cal[key] + sums[i] if key in cal else sums[i]
 
     @abstractmethod
     def _compute_loss(

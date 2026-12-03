@@ -181,3 +181,23 @@ def save_checkpoint(path, payload):
     tmp = path + ".tmp"
     torch.save(payload, tmp)
     os.replace(tmp, path)
+
+
+def is_new_best(test_accuracies, test_losses):
+    """Whether the last evaluation beats all earlier ones (accuracy, else loss)."""
+    import math
+    if test_accuracies and test_accuracies[-1] is not None:
+        vals, sign = test_accuracies, 1.0
+    else:
+        vals, sign = test_losses, -1.0
+    last = vals[-1]
+    if last is None or not math.isfinite(last):
+        return False
+    earlier = [sign * v for v in vals[:-1] if v is not None and math.isfinite(v)]
+    return not earlier or sign * last > max(earlier)
+
+
+def save_model(model, path):
+    """Save ``model.state_dict()`` on the CPU, atomically."""
+    state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    save_checkpoint(path, state)

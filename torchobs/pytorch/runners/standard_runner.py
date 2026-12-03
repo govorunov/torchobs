@@ -92,6 +92,7 @@ class StandardRunner(object):
             problem_params=None,
             wandb_settings=None,
             checkpoint_dir=None,
+            model_dir=None,
             num_workers=None,
             stop_on_divergence=True,
             **optimizer_hyperparams):
@@ -127,6 +128,12 @@ class StandardRunner(object):
                 metric state there after every epoch and resume from it when
                 the same run (same settings) is started again. The file is
                 deleted when the run finishes.
+            model_dir (str): If set, keep the trained weights there (they are
+                otherwise lost): ``<problem>__<optimizer>__s<seed>__<hash>__best.pt``
+                (the epoch with the best test accuracy, or the lowest test loss
+                without accuracy) and ``...__final.pt`` (not written for a
+                diverged run). ``model.state_dict()`` only, on the CPU, so later
+                metrics can be computed without retraining.
             num_workers (int): DataLoader worker processes (default:
                 ``config.get_num_workers()``).
             stop_on_divergence (bool): Stop as soon as a loss is NaN/inf; the
@@ -168,6 +175,7 @@ class StandardRunner(object):
             problem_params=problem_params or {},
             wandb_settings=wandb_settings,
             checkpoint_dir=checkpoint_dir,
+            model_dir=model_dir,
             num_workers=num_workers,
             stop_on_divergence=stop_on_divergence,
             **optimizer_hyperparams,
@@ -177,7 +185,7 @@ class StandardRunner(object):
              learning_rate, lr_sched_epochs, lr_sched_factors, random_seed,
              data_dir, output_dir, train_log_interval, print_train_iter,
              no_logs, experiment=None, run_tags=None, problem_params=None,
-             wandb_settings=None, lr_schedule=None, checkpoint_dir=None,
+             wandb_settings=None, lr_schedule=None, checkpoint_dir=None, model_dir=None,
              num_workers=None, stop_on_divergence=True, **optimizer_hyperparams):
         """Performs the actual run, given all the arguments.
 
@@ -200,7 +208,8 @@ class StandardRunner(object):
             run_tags (dict): Extra key/value tags for the MLflow run.
             problem_params (dict): Extra keyword arguments forwarded to the
                 test problem constructor. Defaults to {}.
-            checkpoint_dir, num_workers, stop_on_divergence: see :meth:`run`.
+            checkpoint_dir, model_dir, num_workers, stop_on_divergence: see
+            :meth:`run`.
             **optimizer_hyperparams: Additional optimizer hyperparameters.
         """
 
@@ -279,6 +288,8 @@ class StandardRunner(object):
         ckpt_path = (runner_utils.checkpoint_path(checkpoint_dir, fingerprint)
                      if checkpoint_dir else None)
         ckpt = runner_utils.load_checkpoint(ckpt_path, fingerprint) if ckpt_path else None
+        model_base = (runner_utils.checkpoint_path(model_dir, fingerprint)[:-len(".pt")]
+                      if model_dir else None)
 
         # --- MLflow experiment + the run a checkpoint continues ---
         exp_name = experiment or "Default"
@@ -302,6 +313,7 @@ class StandardRunner(object):
         hist = {
             "train_losses": [], "test_losses": [], "minibatch_train_losses": [],
             "train_accuracies": [], "test_accuracies": [],
+            "test_ece": [], "test_confidence": [],
             "epoch_times": [], "eval_times": [], "opt_step_times": [],
             "peak_memory_mb": [],
         }
@@ -311,6 +323,9 @@ class StandardRunner(object):
             opt.load_state_dict(ckpt["optimizer"])
             scheduler.load_state_dict(ckpt["scheduler"])
             hist.update(ckpt["hist"])
+            # Checkpoints from before calibration was logged: pad, keep epochs aligned.
+            for key in ("test_ece", "test_confidence"):
+                hist[key] += [None] * (len(hist["test_losses"]) - len(hist[key]))
             start_epoch, global_step = ckpt["next_epoch"], ckpt["global_step"]
             print(f"Resuming from checkpoint {ckpt_path} at epoch {start_epoch}.")
 
@@ -339,6 +354,8 @@ class StandardRunner(object):
             total_acc = 0.0
             num_batches = 0
             has_accuracy = False
+            if is_test:
+                tproblem.start_calibration()
 
             with torch.no_grad():
                 for batch in data_loader:
@@ -352,6 +369,10 @@ class StandardRunner(object):
 
             avg_loss = total_loss / max(num_batches, 1)
             avg_acc = (total_acc / max(num_batches, 1)) if has_accuracy else None
+            if is_test:
+                calibration = tproblem.stop_calibration() or {}
+                hist["test_ece"].append(calibration.get("ece"))
+                hist["test_confidence"].append(calibration.get("confidence"))
 
             label = "TEST:" if is_test else "TRAIN:"
             if avg_acc is not None:
@@ -462,8 +483,14 @@ class StandardRunner(object):
                         epoch_metrics["train_accuracy"] = train_acc
                     if test_acc is not None:
                         epoch_metrics["test_accuracy"] = test_acc
+                    if hist["test_ece"][-1] is not None:
+                        epoch_metrics["test_ece"] = hist["test_ece"][-1]
+                        epoch_metrics["test_confidence"] = hist["test_confidence"][-1]
                     epoch_metrics["lr"] = scheduler.current_lr()
                     mlflow.log_metrics(epoch_metrics, step=epoch)
+                    if model_base and runner_utils.is_new_best(
+                            hist["test_accuracies"], hist["test_losses"]):
+                        runner_utils.save_model(tproblem.model, model_base + "__best.pt")
                     wb.log({**epoch_metrics, "epoch": epoch}, step=global_step)
 
                     if stop_on_divergence and not (math.isfinite(train_loss)
@@ -556,6 +583,9 @@ class StandardRunner(object):
                 wb.finish(exit_code=1)
                 raise
 
+            if model_base and diverged_epoch is None:
+                runner_utils.save_model(tproblem.model, model_base + "__final.pt")
+
             # A diverged run keeps full-length curves: the missing epochs are NaN.
             if diverged_epoch is not None:
                 has_acc = any(a is not None for a in hist["test_accuracies"])
@@ -564,6 +594,8 @@ class StandardRunner(object):
                     hist["test_losses"].append(float("nan"))
                     hist["train_accuracies"].append(float("nan") if has_acc else None)
                     hist["test_accuracies"].append(float("nan") if has_acc else None)
+                    hist["test_ece"].append(None)
+                    hist["test_confidence"].append(None)
 
             test_losses = hist["test_losses"]
             test_accuracies = hist["test_accuracies"]
@@ -581,6 +613,16 @@ class StandardRunner(object):
                 summary_metrics["final_test_accuracy"] = accs[-1]
                 summary_metrics["best_test_accuracy"] = (
                     max(finite_accs) if finite_accs else float("nan"))
+            eces = hist["test_ece"]
+            if any(v is not None for v in eces):
+                if eces[-1] is not None:
+                    summary_metrics["final_test_ece"] = eces[-1]
+                if finite_accs:  # ECE of the best-accuracy epoch (best-checkpoint protocol)
+                    i_best = max((i for i, a in enumerate(test_accuracies)
+                                  if a is not None and math.isfinite(a)),
+                                 key=lambda i: test_accuracies[i])
+                    if eces[i_best] is not None:
+                        summary_metrics["best_accuracy_test_ece"] = eces[i_best]
             summary_metrics.update(_cost_summary(hist, global_step, opt))
             summary_metrics["diverged"] = float(diverged_epoch is not None)
             mlflow.log_metrics(summary_metrics)
@@ -601,6 +643,9 @@ class StandardRunner(object):
             if hist["train_accuracies"] and hist["train_accuracies"][0] is not None:
                 output["train_accuracies"] = hist["train_accuracies"]
                 output["test_accuracies"]  = test_accuracies
+            if any(v is not None for v in hist["test_ece"]):
+                output["test_ece"]        = hist["test_ece"]
+                output["test_confidence"] = hist["test_confidence"]
 
             output["optimizer"]          = self._optimizer_name
             output["optimizer_class"]    = fingerprint["optimizer_class"]

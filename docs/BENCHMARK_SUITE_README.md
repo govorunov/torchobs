@@ -118,6 +118,7 @@ advanced:
 | `lr_schedule` | dict | `null` (constant) | Default LR schedule for all optimizers (README §7) |
 | `num_workers` | int | `4` | DataLoader worker processes per run; CLI `--num-workers` (README §11) |
 | `checkpoint_dir` | string | `null` | Save a checkpoint every epoch and resume interrupted runs; CLI `--checkpoint-dir` (README §11) |
+| `model_dir` | string | `null` | Keep each run's best and final model weights (README §11) |
 | `stop_on_divergence` | bool | `true` | Stop a run when a loss becomes NaN/inf (README §11) |
 | `wandb` | dict | disabled | Weights & Biases logging (README §10) |
 
@@ -528,7 +529,7 @@ results/                         ← JSON files (also written for compatibility)
 Each MLflow run stores:
 - **Params**: `testproblem`, `optimizer`, `batch_size`, `num_epochs`, `learning_rate`, `random_seed`, LR schedule, and all optimizer-specific hyperparameters (prefixed with `hp_`)
 - **Tags**: `torchobs.testproblem`, `torchobs.optimizer`, `torchobs.run_datetime`, plus any custom `run_tags` from the YAML
-- **Metrics**: per-epoch `train_loss`, `test_loss`, `train_accuracy`, `test_accuracy`; per-minibatch `minibatch_train_loss`; summary `final_test_loss`, `best_test_loss`, `final_test_accuracy`, `best_test_accuracy`
+- **Metrics**: per-epoch `train_loss`, `test_loss`, `train_accuracy`, `test_accuracy`, `test_ece`, `test_confidence` (classification); per-minibatch `minibatch_train_loss`; summary `final_test_loss`, `best_test_loss`, `final_test_accuracy`, `best_test_accuracy`, `final_test_ece`, `best_accuracy_test_ece`
 - **Artifact**: `run_data.json` — full time-series for fast report generation
 
 ## Tips and Best Practices
